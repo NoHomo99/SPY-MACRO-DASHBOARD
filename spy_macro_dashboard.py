@@ -4,6 +4,7 @@ Logic: pullback + fear/oversold washout -> wait for a turn (VIX rolling over, pr
 Requirements: streamlit yfinance pandas numpy requests
 """
 import os
+import math
 
 import altair as alt
 import numpy as np
@@ -15,6 +16,7 @@ import yfinance as yf
 st.set_page_config(page_title="SPY Pullback Entries", layout="wide")
 FRED_URL = "https://api.stlouisfed.org/fred/series/observations"
 START = "1999-01-01"
+DIV_Y = 0.017  # assumed SPY dividend yield for option pricing
 
 # ---------------- Sidebar ----------------
 st.sidebar.header("Settings")
@@ -35,6 +37,14 @@ fed_months = st.sidebar.number_input("Hiking = fed funds up over last N months",
 fed_rise = st.sidebar.number_input("...by at least (pct pts)", value=0.25, step=0.25)
 cooldown = st.sidebar.number_input("Min trading days between signals", value=10, step=1)
 start_year = st.sidebar.number_input("Analysis start year", value=2000, min_value=2000, max_value=2024, step=1)
+st.sidebar.subheader("Bull call spread (model)")
+opt_dte = st.sidebar.number_input("Days to expiry at entry", value=45, min_value=14, step=5)
+opt_long = st.sidebar.number_input("Long call strike vs spot (%)", value=0.0, step=0.5)
+opt_short = st.sidebar.number_input("Short call strike vs spot (%)", value=5.0, step=0.5)
+opt_exit = st.sidebar.number_input("Exit with N days left (0 = hold to expiry)", value=21, min_value=0, step=7)
+iv_mult = st.sidebar.number_input("Implied vol = VIX x", value=1.0, step=0.05)
+skew_pts = st.sidebar.number_input("Call skew: vol pts lost per +1% strike", value=0.4, step=0.1)
+slip = st.sidebar.number_input("Slippage per side ($/share)", value=0.10, step=0.05)
 if st.sidebar.button("Refresh data"):
     st.cache_data.clear()
 
@@ -73,7 +83,7 @@ def prices(tickers: tuple, start: str) -> pd.DataFrame:
 
 
 try:
-    px = prices(("SPY", "^VIX", "HYG", "IEF"), START)
+    px = prices(("SPY", "^VIX", "HYG", "IEF", "^IRX"), START)
 except Exception as e:
     st.error(f"Data load failed: {e}")
     st.stop()
@@ -82,6 +92,11 @@ spy = px["SPY"].dropna()
 idx = spy.index
 vix = px["^VIX"].reindex(idx).ffill()
 hy = (px["HYG"] / px["IEF"]).reindex(idx).ffill()  # falling ratio = credit spreads widening
+
+if "^IRX" in px.columns:
+    rf = (px["^IRX"] / 100).reindex(idx).ffill().fillna(0.02)
+else:
+    rf = pd.Series(0.02, index=idx)
 
 ff_chg = pd.Series(np.nan, index=idx)
 if fed_gate:
@@ -98,7 +113,7 @@ if fed_gate:
     ff_chg = ff - ff.shift(int(fed_months * 21))
 
 # ---------------- Indicators ----------------
-d = pd.DataFrame({"spy": spy, "vix": vix, "hy": hy, "ff_chg": ff_chg})
+d = pd.DataFrame({"spy": spy, "vix": vix, "hy": hy, "ff_chg": ff_chg, "rf": rf})
 d["hiking"] = d.ff_chg >= fed_rise
 d["high"] = d.spy.rolling(int(lookback)).max()
 d["dd"] = d.spy / d.high - 1
@@ -309,6 +324,135 @@ thin = sum(1 for v in res.values() if v[0] < 20)
 st.write(f"{beat} of {len(res)} nearby settings beat All days on both 21d win % ({base_win:.1f}) "
          f"and 63d avg % ({base_ret:.1f}). {thin} cells have fewer than 20 signals, so read those loosely.")
 st.caption("Centered on your sidebar settings. An edge that only appears in one cell is likely overfit.")
+
+# ---------------- Bull call spread (model) ----------------
+st.header("Bull call spread on these signals (model-based)")
+st.caption("Priced with Black-Scholes using VIX as implied volatility. Real quotes differ (skew, term "
+           "structure, bid/ask), so treat this as a guide to the structure, not a P&L forecast.")
+
+
+def _ncdf(x):
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def bs_call(S, K, T, r, q, sig):
+    if T <= 0:
+        return max(S - K, 0.0)
+    sig = max(sig, 0.05)
+    d1 = (math.log(S / K) + (r - q + 0.5 * sig * sig) * T) / (sig * math.sqrt(T))
+    d2 = d1 - sig * math.sqrt(T)
+    return S * math.exp(-q * T) * _ncdf(d1) - K * math.exp(-r * T) * _ncdf(d2)
+
+
+def sigma_at(S, K, vix_lvl):
+    return vix_lvl / 100 * iv_mult - skew_pts / 100 * ((K / S - 1) * 100)
+
+
+def spread_price(S, k1, k2, T, r, vix_lvl):
+    return (bs_call(S, k1, T, r, DIV_Y, sigma_at(S, k1, vix_lvl))
+            - bs_call(S, k2, T, r, DIV_Y, sigma_at(S, k2, vix_lvl)))
+
+
+spy_a, vix_a, rf_a = d.spy.values, d.vix.values, d.rf.values
+idx_pos = {dt_: i_ for i_, dt_ in enumerate(d.index)}
+
+
+def simulate(dates, dte, long_pct, short_pct, exit_dte):
+    cols = ["Date", "Spot", "VIX", "Debit", "Debit % width", "Exit value", "P&L", "Return on debit %",
+            "P&L % of spot", "Stock % (same hold)"]
+    if short_pct <= long_pct:
+        return pd.DataFrame(columns=cols)
+    hold = int(round((dte - exit_dte) * 252 / 365))
+    out = []
+    for dt_ in dates:
+        i = idx_pos[dt_] + 1  # buy at the next day's close
+        j = i + hold
+        if j >= len(d):
+            continue  # still open, no outcome yet
+        S0, v0, r0 = spy_a[i], vix_a[i], rf_a[i]
+        k1, k2 = S0 * (1 + long_pct / 100), S0 * (1 + short_pct / 100)
+        debit = spread_price(S0, k1, k2, dte / 365, r0, v0) + slip
+        S1, v1, r1 = spy_a[j], vix_a[j], rf_a[j]
+        if exit_dte <= 0:
+            val = max(S1 - k1, 0.0) - max(S1 - k2, 0.0)
+        else:
+            val = max(spread_price(S1, k1, k2, exit_dte / 365, r1, v1) - slip, 0.0)
+        pnl = val - debit
+        out.append([dt_, S0, v0, debit, debit / (k2 - k1) * 100, val, pnl, pnl / debit * 100,
+                    pnl / S0 * 100, (S1 / S0 - 1) * 100])
+    return pd.DataFrame(out, columns=cols)
+
+
+# Today's illustrative structure
+S_now, v_now, r_now = float(t.spy), float(t.vix), float(t.rf)
+K1, K2 = round(S_now * (1 + opt_long / 100)), round(S_now * (1 + opt_short / 100))
+if K2 > K1:
+    deb = spread_price(S_now, K1, K2, opt_dte / 365, r_now, v_now) + slip
+    wid = K2 - K1
+    st.subheader("Today's structure (model estimate)")
+    st.dataframe(pd.DataFrame({
+        "Item": ["Buy call", "Sell call", "Approx. expiry", "Est. debit", "Debit % of width",
+                 "Max loss", "Max profit", "Breakeven", "Reward / risk"],
+        "Value": [f"{K1:g} strike", f"{K2:g} strike", str((d.index[-1] + pd.Timedelta(days=int(opt_dte))).date()),
+                  f"${deb:.2f}", f"{deb / wid * 100:.0f}%", f"${deb:.2f} (x100 per spread)",
+                  f"${wid - deb:.2f}", f"{K1 + deb:.2f}", f"{(wid - deb) / deb:.2f} : 1"],
+    }), hide_index=True, use_container_width=True)
+    st.caption(f"Based on SPY {S_now:.2f} and VIX {v_now:.1f}. Check real quotes in your broker before trading.")
+
+trades = simulate(chosen, opt_dte, opt_long, opt_short, opt_exit)
+if trades.empty:
+    st.info("No completed spread trades with these settings (short strike must be above the long strike).")
+else:
+    gains = trades.loc[trades["P&L"] > 0, "P&L"].sum()
+    losses = -trades.loc[trades["P&L"] < 0, "P&L"].sum()
+    summ = pd.DataFrame({
+        "Metric": ["Completed trades", "Win %", "Avg return on debit %", "Median return on debit %",
+                   "Trades losing > 50% of debit (%)", "Profit factor", "Avg debit % of width",
+                   "Avg spread P&L, % of spot", "Avg SPY return, same hold %"],
+        "Value": [len(trades), (trades["P&L"] > 0).mean() * 100, trades["Return on debit %"].mean(),
+                  trades["Return on debit %"].median(), (trades["Return on debit %"] < -50).mean() * 100,
+                  gains / losses if losses > 0 else float("nan"), trades["Debit % width"].mean(),
+                  trades["P&L % of spot"].mean(), trades["Stock % (same hold)"].mean()],
+    })
+    summ["Value"] = summ["Value"].round(1)
+    st.subheader("Results on past entry signals")
+    st.dataframe(summ, hide_index=True, use_container_width=True)
+    st.caption("Entered at the next day's close after each signal. Signals still open are excluded. "
+               "Return on debit is per dollar risked; the P&L % of spot figure puts the spread on the same "
+               "footing as owning SPY.")
+
+    era_rows2 = []
+    for name, a, b in eras:
+        m = (trades["Date"] >= a) & (trades["Date"] <= b)
+        if m.any():
+            sub = trades[m]
+            era_rows2.append({"Era": name, "Trades": len(sub), "Win %": (sub["P&L"] > 0).mean() * 100,
+                              "Avg return on debit %": sub["Return on debit %"].mean(),
+                              "SPY same hold %": sub["Stock % (same hold)"].mean()})
+    if era_rows2:
+        st.subheader("Spread results by era")
+        st.dataframe(pd.DataFrame(era_rows2).round(1), hide_index=True, use_container_width=True)
+
+    st.subheader("Structure grid (days to expiry x short strike)")
+    dtes, shorts = [30, 45, 60, 90], [3.0, 5.0, 7.0]
+    g_res = {}
+    for de in dtes:
+        for sh in shorts:
+            ex = 0 if opt_exit <= 0 else min(int(opt_exit), de // 2)
+            tr = simulate(chosen, de, opt_long, sh, ex)
+            g_res[(de, sh)] = ((tr["P&L"] > 0).mean() * 100 if len(tr) else np.nan,
+                               tr["Return on debit %"].mean() if len(tr) else np.nan)
+
+    def g_df(i):
+        return pd.DataFrame([[g_res[(de, sh)][i] for sh in shorts] for de in dtes],
+                            index=[f"{de} DTE" for de in dtes],
+                            columns=[f"short +{sh:g}%" for sh in shorts]).round(1)
+
+    gt1, gt2 = st.tabs(["Avg return on debit %", "Win %"])
+    gt1.dataframe(g_df(1), use_container_width=True)
+    gt2.dataframe(g_df(0), use_container_width=True)
+    st.caption("Uses your long-strike, exit and pricing settings from the sidebar. Look for broad regions that "
+               "work, not a single best cell.")
 
 if chosen:
     st.subheader("Recent signals")
