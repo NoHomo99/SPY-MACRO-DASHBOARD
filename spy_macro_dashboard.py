@@ -211,6 +211,58 @@ for name, a, b in eras:
     })
 st.dataframe(pd.DataFrame(era_rows).round(1), hide_index=True, use_container_width=True)
 
+# ---------------- Robustness grid ----------------
+st.subheader("Robustness grid (nearby settings)")
+
+
+def sig_mask(dd_p, turn_p):
+    cd = d.dd <= -dd_p / 100
+    cf = d.vix >= fear_mult * d.vix50
+    co = d.rsi < rsi_thr
+    n = cd.astype(int) + cf.astype(int) + co.astype(int)
+    su = (cd & (n >= min_cond)).astype(float).rolling(int(window), min_periods=1).max() == 1
+    tn = (d.vix_off <= -turn_p / 100) & (d.spy > d.sma5)
+    return su & tn & d.gate
+
+
+def dedupe(raw):
+    out = pd.Series(False, index=d.index)
+    last = None
+    for dt_ in d.index[raw]:
+        if last is None or pos[dt_] - pos[last] >= cooldown:
+            out.loc[dt_] = True
+            last = dt_
+    return out
+
+
+depths = [max(1.0, dd_thr - 1), dd_thr, dd_thr + 1]
+turns = [max(5.0, turn_pct - 5), turn_pct, turn_pct + 5]
+res = {}
+for a_ in depths:
+    for b_ in turns:
+        m_ = dedupe(sig_mask(a_, b_))
+        res[(a_, b_)] = (int(m_.sum()), (fwd[21][m_].dropna() > 0).mean() * 100, fwd[63][m_].mean() * 100)
+
+
+def grid_df(i):
+    return pd.DataFrame(
+        [[res[(a_, b_)][i] for b_ in turns] for a_ in depths],
+        index=[f"depth {a_:g}%" for a_ in depths],
+        columns=[f"VIX turn {b_:g}%" for b_ in turns],
+    ).round(1)
+
+
+tab1, tab2, tab3 = st.tabs(["Signals", "21d win %", "63d avg %"])
+tab1.dataframe(grid_df(0), use_container_width=True)
+tab2.dataframe(grid_df(1), use_container_width=True)
+tab3.dataframe(grid_df(2), use_container_width=True)
+base_win, base_ret = rows[2]["21d win %"], rows[2]["63d avg %"]
+beat = sum(1 for v in res.values() if v[1] > base_win and v[2] > base_ret)
+thin = sum(1 for v in res.values() if v[0] < 20)
+st.write(f"{beat} of {len(res)} nearby settings beat All days on both 21d win % ({base_win:.1f}) "
+         f"and 63d avg % ({base_ret:.1f}). {thin} cells have fewer than 20 signals, so read those loosely.")
+st.caption("Centered on your sidebar settings. An edge that only appears in one cell is likely overfit.")
+
 if chosen:
     st.subheader("Recent signals")
     rec = pd.DataFrame({
