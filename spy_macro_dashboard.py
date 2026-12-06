@@ -14,7 +14,7 @@ import yfinance as yf
 
 st.set_page_config(page_title="SPY Pullback Entries", layout="wide")
 FRED_URL = "https://api.stlouisfed.org/fred/series/observations"
-START = "2012-01-01"
+START = "1999-01-01"
 
 # ---------------- Sidebar ----------------
 st.sidebar.header("Settings")
@@ -31,6 +31,7 @@ st.sidebar.subheader("Gates (block entries when off)")
 trend_gate = st.sidebar.checkbox("SPY above 200d SMA", value=True)
 credit_gate = st.sidebar.checkbox("Credit not stressed (HYG/IEF z > -1.5)", value=True)
 cooldown = st.sidebar.number_input("Min trading days between signals", value=10, step=1)
+start_year = st.sidebar.number_input("Analysis start year", value=2000, min_value=2000, max_value=2024, step=1)
 if st.sidebar.button("Refresh data"):
     st.cache_data.clear()
 
@@ -88,6 +89,17 @@ entry_raw = setup & turn & gate
 
 d = d.assign(c_depth=c_depth, c_fear=c_fear, c_over=c_over, setup=setup, turn=turn,
              gate=gate, entry_raw=entry_raw).iloc[260:].copy()
+
+# Restrict analysis period. The credit gate needs HYG (launched 2007) plus a 1-year warmup,
+# so when it is on, days without credit data are excluded rather than silently blocked.
+d = d[d.index >= f"{int(start_year)}-01-01"]
+if credit_gate:
+    d = d[d.hy_z.notna()]
+if len(d) < 300:
+    st.error("Not enough data for these settings.")
+    st.stop()
+st.caption(f"Analysis period: {d.index[0].date()} to {d.index[-1].date()}"
+           + (" (credit gate on: starts when HYG data allows)" if credit_gate else ""))
 
 # De-duplicate signals with a cooldown
 pos = pd.Series(range(len(d)), index=d.index)
@@ -178,6 +190,26 @@ rows = [
 st.dataframe(pd.DataFrame(rows).round(1), hide_index=True, use_container_width=True)
 st.caption("Returns are measured from the next day's close after the signal. "
            "'Worst dip' is the average lowest point in the following 21 trading days.")
+
+st.subheader("By era (does it hold in bear markets?)")
+eras = [("2000-02 dot-com bust", "2000-01-01", "2002-12-31"), ("2003-07 recovery", "2003-01-01", "2007-12-31"),
+        ("2008-09 financial crisis", "2008-01-01", "2009-12-31"), ("2010-19 bull", "2010-01-01", "2019-12-31"),
+        ("2020 onward", "2020-01-01", "2100-01-01")]
+era_rows = []
+for name, a, b in eras:
+    inera = pd.Series((d.index >= a) & (d.index <= b), index=d.index)
+    if not inera.any():
+        continue
+    m = entry_mask & inera
+    era_rows.append({
+        "Era": name,
+        "Signals": int(m.sum()),
+        "21d win %": (fwd[21][m].dropna() > 0).mean() * 100,
+        "Signals 63d avg %": fwd[63][m].mean() * 100,
+        "All-days 63d avg %": fwd[63][inera].mean() * 100,
+        "Worst dip 21d %": mae[m].mean() * 100,
+    })
+st.dataframe(pd.DataFrame(era_rows).round(1), hide_index=True, use_container_width=True)
 
 if chosen:
     st.subheader("Recent signals")
