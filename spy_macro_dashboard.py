@@ -40,13 +40,13 @@ st.title("SPY Pullback Entries")
 
 # ---------------- Data ----------------
 @st.cache_data(ttl=900)
-def prices(tickers: tuple) -> pd.DataFrame:
-    df = yf.download(list(tickers), start=START, auto_adjust=True, progress=False)["Close"]
+def prices(tickers: tuple, start: str) -> pd.DataFrame:
+    df = yf.download(list(tickers), start=start, auto_adjust=True, progress=False)["Close"]
     return df.dropna(how="all")
 
 
 try:
-    px = prices(("SPY", "^VIX", "HYG", "IEF"))
+    px = prices(("SPY", "^VIX", "HYG", "IEF"), START)
 except Exception as e:
     st.error(f"Data load failed: {e}")
     st.stop()
