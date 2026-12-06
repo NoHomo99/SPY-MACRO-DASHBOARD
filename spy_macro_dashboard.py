@@ -18,7 +18,6 @@ START = "2012-01-01"
 
 # ---------------- Sidebar ----------------
 st.sidebar.header("Settings")
-key = st.sidebar.text_input("FRED API key", value=os.getenv("FRED_API_KEY", ""), type="password")
 st.sidebar.subheader("Pullback / washout")
 lookback = st.sidebar.number_input("Measure drawdown from N-day high", value=60, step=5)
 dd_thr = st.sidebar.number_input("Pullback depth (%)", value=4.0, step=0.5)
@@ -30,32 +29,15 @@ st.sidebar.subheader("Turn confirmation")
 turn_pct = st.sidebar.number_input("VIX down from 10d high by (%)", value=15.0, step=1.0)
 st.sidebar.subheader("Gates (block entries when off)")
 trend_gate = st.sidebar.checkbox("SPY above 200d SMA", value=True)
-credit_gate = st.sidebar.checkbox("Credit not stressed (HY OAS z < 1.5)", value=True)
+credit_gate = st.sidebar.checkbox("Credit not stressed (HYG/IEF z > -1.5)", value=True)
 cooldown = st.sidebar.number_input("Min trading days between signals", value=10, step=1)
 if st.sidebar.button("Refresh data"):
     st.cache_data.clear()
 
 st.title("SPY Pullback Entries")
-if not key:
-    st.info("Enter your FRED API key in the sidebar to load data.")
-    st.stop()
 
 
 # ---------------- Data ----------------
-@st.cache_data(ttl=3600)
-def fred(series: str, api_key: str) -> pd.Series:
-    r = requests.get(
-        FRED_URL,
-        params=dict(series_id=series, api_key=api_key, file_type="json", observation_start=START),
-        timeout=20,
-    )
-    r.raise_for_status()
-    obs = pd.DataFrame(r.json()["observations"])
-    s = pd.to_numeric(obs["value"], errors="coerce")
-    s.index = pd.to_datetime(obs["date"])
-    return s.dropna()
-
-
 @st.cache_data(ttl=900)
 def prices(tickers: tuple) -> pd.DataFrame:
     df = yf.download(list(tickers), start=START, auto_adjust=True, progress=False)["Close"]
@@ -63,8 +45,7 @@ def prices(tickers: tuple) -> pd.DataFrame:
 
 
 try:
-    px = prices(("SPY", "^VIX"))
-    hy_raw = fred("BAMLH0A0HYM2", key)
+    px = prices(("SPY", "^VIX", "HYG", "IEF"))
 except Exception as e:
     st.error(f"Data load failed: {e}")
     st.stop()
@@ -72,7 +53,7 @@ except Exception as e:
 spy = px["SPY"].dropna()
 idx = spy.index
 vix = px["^VIX"].reindex(idx).ffill()
-hy = hy_raw.reindex(hy_raw.index.union(idx)).ffill().reindex(idx).shift(1)  # 1-day release lag
+hy = (px["HYG"] / px["IEF"]).reindex(idx).ffill()  # falling ratio = credit spreads widening
 
 # ---------------- Indicators ----------------
 d = pd.DataFrame({"spy": spy, "vix": vix, "hy": hy})
@@ -101,7 +82,7 @@ gate = pd.Series(True, index=d.index)
 if trend_gate:
     gate &= d.spy > d.sma200
 if credit_gate:
-    gate &= d.hy_z < 1.5
+    gate &= d.hy_z > -1.5
 
 entry_raw = setup & turn & gate
 
@@ -149,7 +130,7 @@ check = pd.DataFrame(
         ("Gate: SPY above 200d SMA" + ("" if trend_gate else " (off)"), f"{t.spy:.2f} vs {t.sma200:.2f}",
          ok(t.spy > t.sma200) if trend_gate else "➖"),
         ("Gate: credit not stressed" + ("" if credit_gate else " (off)"), f"z = {t.hy_z:.2f}",
-         ok(t.hy_z < 1.5) if credit_gate else "➖"),
+         ok(t.hy_z > -1.5) if credit_gate else "➖"),
     ],
     columns=["Condition", "Value", "Met"],
 )
@@ -208,5 +189,5 @@ if chosen:
     }).iloc[::-1].head(12)
     st.dataframe(rec, hide_index=True, use_container_width=True)
 
-st.caption("Research tool, not financial advice. Data: Yahoo Finance and FRED (ICE BofA). "
+st.caption("Research tool, not financial advice. Data: Yahoo Finance (SPY, VIX, HYG, IEF). "
            "Past signal performance does not guarantee future results; sample sizes are small.")
