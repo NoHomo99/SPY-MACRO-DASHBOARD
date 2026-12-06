@@ -1,33 +1,41 @@
 """
-SPY Macro Filter Dashboard
-Setup:   pip install streamlit yfinance pandas numpy requests lxml
-Key:     free FRED API key -> https://fred.stlouisfed.org/docs/api/api_key.html
-Run:     export FRED_API_KEY=your_key && streamlit run spy_macro_dashboard.py
+SPY Pullback Entry Dashboard (v2)
+Logic: pullback + fear/oversold washout -> wait for a turn (VIX rolling over, price recovering).
+Requirements: streamlit yfinance pandas numpy requests
 """
-import io
 import os
 
+import altair as alt
 import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
 import yfinance as yf
 
-st.set_page_config(page_title="SPY Macro Filter", layout="wide")
+st.set_page_config(page_title="SPY Pullback Entries", layout="wide")
 FRED_URL = "https://api.stlouisfed.org/fred/series/observations"
 START = "2012-01-01"
 
 # ---------------- Sidebar ----------------
 st.sidebar.header("Settings")
 key = st.sidebar.text_input("FRED API key", value=os.getenv("FRED_API_KEY", ""), type="password")
-vix_thr = st.sidebar.number_input("VIX threshold", value=25.0, step=1.0)
-use_breadth = st.sidebar.checkbox("Include live breadth (slow, ~500 tickers)", value=False)
-full_cut = st.sidebar.slider("Full position at score >=", 0.0, 1.0, 0.66, 0.01)
-half_cut = st.sidebar.slider("Half position at score >=", 0.0, 1.0, 0.33, 0.01)
+st.sidebar.subheader("Pullback / washout")
+lookback = st.sidebar.number_input("Measure drawdown from N-day high", value=60, step=5)
+dd_thr = st.sidebar.number_input("Pullback depth (%)", value=4.0, step=0.5)
+fear_mult = st.sidebar.number_input("Fear: VIX >= x times its 50d avg", value=1.25, step=0.05)
+rsi_thr = st.sidebar.number_input("Oversold: RSI(14) below", value=35, step=1)
+min_cond = st.sidebar.selectbox("Washout needs this many of 3 conditions", [1, 2, 3], index=1)
+window = st.sidebar.number_input("Washout stays active for N days", value=7, step=1)
+st.sidebar.subheader("Turn confirmation")
+turn_pct = st.sidebar.number_input("VIX down from 10d high by (%)", value=15.0, step=1.0)
+st.sidebar.subheader("Gates (block entries when off)")
+trend_gate = st.sidebar.checkbox("SPY above 200d SMA", value=True)
+credit_gate = st.sidebar.checkbox("Credit not stressed (HY OAS z < 1.5)", value=True)
+cooldown = st.sidebar.number_input("Min trading days between signals", value=10, step=1)
 if st.sidebar.button("Refresh data"):
     st.cache_data.clear()
 
-st.title("SPY Macro Filter")
+st.title("SPY Pullback Entries")
 if not key:
     st.info("Enter your FRED API key in the sidebar to load data.")
     st.stop()
@@ -42,9 +50,9 @@ def fred(series: str, api_key: str) -> pd.Series:
         timeout=20,
     )
     r.raise_for_status()
-    d = pd.DataFrame(r.json()["observations"])
-    s = pd.to_numeric(d["value"], errors="coerce")
-    s.index = pd.to_datetime(d["date"])
+    obs = pd.DataFrame(r.json()["observations"])
+    s = pd.to_numeric(obs["value"], errors="coerce")
+    s.index = pd.to_datetime(obs["date"])
     return s.dropna()
 
 
@@ -54,120 +62,151 @@ def prices(tickers: tuple) -> pd.DataFrame:
     return df.dropna(how="all")
 
 
-@st.cache_data(ttl=86400)
-def breadth_pct() -> float:
-    html = requests.get(
-        "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies",
-        headers={"User-Agent": "Mozilla/5.0"},
-        timeout=20,
-    ).text
-    tickers = pd.read_html(io.StringIO(html))[0]["Symbol"].str.replace(".", "-", regex=False).tolist()
-    px = yf.download(tickers, period="14mo", auto_adjust=True, progress=False)["Close"]
-    sma = px.rolling(200).mean().iloc[-1]
-    ok = sma.notna()
-    return float((px.iloc[-1][ok] > sma[ok]).mean() * 100)
-
-
 try:
     px = prices(("SPY", "^VIX"))
-    hy = fred("BAMLH0A0HYM2", key)   # ICE BofA US High Yield OAS
-    nfci = fred("NFCI", key)         # Chicago Fed National Financial Conditions
-    curve = fred("T10Y3M", key)      # 10y minus 3m Treasury
+    hy_raw = fred("BAMLH0A0HYM2", key)
 except Exception as e:
     st.error(f"Data load failed: {e}")
     st.stop()
 
-spy, vix = px["SPY"].dropna(), px["^VIX"].dropna()
+spy = px["SPY"].dropna()
 idx = spy.index
+vix = px["^VIX"].reindex(idx).ffill()
+hy = hy_raw.reindex(hy_raw.index.union(idx)).ffill().reindex(idx).shift(1)  # 1-day release lag
 
+# ---------------- Indicators ----------------
+d = pd.DataFrame({"spy": spy, "vix": vix, "hy": hy})
+d["high"] = d.spy.rolling(int(lookback)).max()
+d["dd"] = d.spy / d.high - 1
+delta = d.spy.diff()
+gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+d["rsi"] = 100 - 100 / (1 + gain / loss)
+d["vix50"] = d.vix.rolling(50).mean()
+d["vix10hi"] = d.vix.rolling(10).max()
+d["vix_off"] = d.vix / d.vix10hi - 1
+d["sma5"] = d.spy.rolling(5).mean()
+d["sma200"] = d.spy.rolling(200).mean()
+d["hy_z"] = (d.hy - d.hy.rolling(252).mean()) / d.hy.rolling(252).std()
 
-def daily(s: pd.Series, lag: int) -> pd.Series:
-    """Forward-fill onto SPY trading days, then lag to mimic release delays."""
-    return s.reindex(s.index.union(idx)).ffill().reindex(idx).shift(lag)
+c_depth = d.dd <= -dd_thr / 100
+c_fear = d.vix >= fear_mult * d.vix50
+c_over = d.rsi < rsi_thr
+n_met = c_depth.astype(int) + c_fear.astype(int) + c_over.astype(int)
+washout_day = c_depth & (n_met >= min_cond)
+setup = washout_day.astype(float).rolling(int(window)).max() == 1
 
+turn = (d.vix_off <= -turn_pct / 100) & (d.spy > d.sma5)
+gate = pd.Series(True, index=d.index)
+if trend_gate:
+    gate &= d.spy > d.sma200
+if credit_gate:
+    gate &= d.hy_z < 1.5
 
-hy_d, nfci_d, curve_d = daily(hy, 1), daily(nfci, 5), daily(curve, 1)
-vix_d = vix.reindex(idx).ffill()
+entry_raw = setup & turn & gate
 
-inputs = pd.DataFrame(
-    {
-        "SPY": spy,
-        "SPY 200d SMA": spy.rolling(200).mean(),
-        "HY OAS (%)": hy_d,
-        "HY OAS 1y avg": hy_d.rolling(252).mean(),
-        "VIX": vix_d,
-        "NFCI": nfci_d,
-        "NFCI 1y avg": nfci_d.rolling(252).mean(),
-        "10y-3m (%)": curve_d,
-    }
-).iloc[260:]
+d = d.assign(c_depth=c_depth, c_fear=c_fear, c_over=c_over, setup=setup, turn=turn,
+             gate=gate, entry_raw=entry_raw).iloc[260:].copy()
 
-signals = pd.DataFrame(
-    {
-        "Trend (SPY > 200d SMA)": inputs["SPY"] > inputs["SPY 200d SMA"],
-        "Credit (HY OAS < 1y avg)": inputs["HY OAS (%)"] < inputs["HY OAS 1y avg"],
-        f"Volatility (VIX < {vix_thr:g})": inputs["VIX"] < vix_thr,
-        "Fin. conditions (NFCI < 1y avg)": inputs["NFCI"] < inputs["NFCI 1y avg"],
-        "Yield curve (10y-3m > 0)": inputs["10y-3m (%)"] > 0,
-    }
-).astype(int)
+# De-duplicate signals with a cooldown
+pos = pd.Series(range(len(d)), index=d.index)
+chosen, last = [], None
+for dt_ in d.index[d.entry_raw]:
+    if last is None or pos[dt_] - pos[last] >= cooldown:
+        chosen.append(dt_)
+        last = dt_
+entry_mask = pd.Series(False, index=d.index)
+entry_mask.loc[chosen] = True
 
-latest = signals.iloc[-1].copy()
-max_score = len(latest)
-if use_breadth:
-    try:
-        b = breadth_pct()
-        latest["Breadth (% > 200d SMA > 50)"] = int(b > 50)
-        max_score += 1
-    except Exception as e:
-        st.warning(f"Breadth unavailable: {e}")
-        b = None
+# ---------------- Today's status ----------------
+t = d.iloc[-1]
+if t.entry_raw:
+    status = "🟢 ENTRY SIGNAL"
+elif t.setup and not t.gate:
+    status = "🟠 Washout seen, but blocked by a gate"
+elif t.setup:
+    status = "🟡 Washout: waiting for turn confirmation"
+elif t.dd <= -dd_thr / 200:
+    status = "🔵 Pullback forming"
 else:
-    b = None
+    status = "⚪ No setup (near highs)"
 
-score = int(latest.sum())
-frac = score / max_score
-exposure = 1.0 if frac >= full_cut else 0.5 if frac >= half_cut else 0.0
-
-# ---------------- Display ----------------
 c1, c2, c3 = st.columns(3)
-c1.metric("Composite score", f"{score} / {max_score}")
-c2.metric("Suggested exposure", f"{exposure:.0%}")
-c3.metric("As of", str(inputs.index[-1].date()))
+c1.metric("Status", status)
+c2.metric("Drawdown from high", f"{t.dd * 100:.1f}%")
+c3.metric("As of", str(d.index[-1].date()))
 
-st.subheader("Signals")
-cols = st.columns(len(latest))
-for col, (name, val) in zip(cols, latest.items()):
-    col.metric(name, "Risk-on ✅" if val else "Risk-off ❌")
+st.subheader("Checklist (today)")
+ok = lambda b: "✅" if bool(b) else "❌"
+check = pd.DataFrame(
+    [
+        (f"Pullback ≥ {dd_thr:g}% from {int(lookback)}d high", f"{t.dd * 100:.1f}%", ok(t.c_depth)),
+        (f"Fear: VIX ≥ {fear_mult:g}x 50d avg", f"{t.vix:.1f} vs {t.vix50 * fear_mult:.1f}", ok(t.c_fear)),
+        (f"Oversold: RSI(14) < {rsi_thr}", f"{t.rsi:.0f}", ok(t.c_over)),
+        (f"Washout active (≥{min_cond} of 3, last {int(window)}d)", "", ok(t.setup)),
+        (f"VIX down ≥ {turn_pct:g}% from 10d high", f"{t.vix_off * 100:.1f}%", ok(t.vix_off <= -turn_pct / 100)),
+        ("SPY above 5d average", f"{t.spy:.2f} vs {t.sma5:.2f}", ok(t.spy > t.sma5)),
+        ("Gate: SPY above 200d SMA" + ("" if trend_gate else " (off)"), f"{t.spy:.2f} vs {t.sma200:.2f}",
+         ok(t.spy > t.sma200) if trend_gate else "➖"),
+        ("Gate: credit not stressed" + ("" if credit_gate else " (off)"), f"z = {t.hy_z:.2f}",
+         ok(t.hy_z < 1.5) if credit_gate else "➖"),
+    ],
+    columns=["Condition", "Value", "Met"],
+)
+st.dataframe(check, hide_index=True, use_container_width=True)
 
-st.subheader("Latest inputs")
-last = inputs.iloc[-1]
-table = pd.DataFrame(
-    {
-        "Value": [last["SPY"], last["SPY 200d SMA"], last["HY OAS (%)"], last["HY OAS 1y avg"],
-                  last["VIX"], last["NFCI"], last["NFCI 1y avg"], last["10y-3m (%)"]]
-        + ([b] if b is not None else []),
-    },
-    index=["SPY", "SPY 200d SMA", "HY OAS (%)", "HY OAS 1y avg", "VIX", "NFCI", "NFCI 1y avg",
-           "10y-3m (%)"] + (["Breadth (% above 200d)"] if b is not None else []),
-).round(2)
-st.dataframe(table, use_container_width=True)
+# ---------------- Chart with entry markers ----------------
+st.subheader("SPY with past entry signals")
+line = alt.Chart(pd.DataFrame({"Date": d.index, "SPY": d.spy.values})).mark_line().encode(
+    x="Date:T", y=alt.Y("SPY:Q", scale=alt.Scale(zero=False)))
+if chosen:
+    pts = alt.Chart(pd.DataFrame({"Date": chosen, "SPY": d.spy.loc[chosen].values})).mark_point(
+        color="red", filled=True, size=70).encode(x="Date:T", y="SPY:Q")
+    st.altair_chart(line + pts, use_container_width=True)
+else:
+    st.altair_chart(line, use_container_width=True)
+    st.warning("No entry signals with these settings. Loosen thresholds or turn off a gate.")
 
-st.subheader("History (5 signals, lagged for release delays)")
-hist = signals.sum(axis=1)
-st.line_chart(pd.DataFrame({"Score": hist, "Score (10d avg)": hist.rolling(10).mean()}))
-st.line_chart(inputs["SPY"].rename("SPY"))
+# ---------------- Event study ----------------
+st.subheader("What happened after signals")
+H = [5, 21, 63]
+entry_px = d.spy.shift(-1)  # assume you buy the next day's close
+fwd = {h: d.spy.shift(-1 - h) / entry_px - 1 for h in H}
+mae = pd.concat([d.spy.shift(-k) for k in range(2, 23)], axis=1).min(axis=1) / entry_px - 1
+mae = mae.where(fwd[21].notna())
 
-# Simple backtest: exposure set from prior day's score, vs buy and hold
-f = hist / signals.shape[1]
-expo = pd.Series(np.where(f >= full_cut, 1.0, np.where(f >= half_cut, 0.5, 0.0)), index=f.index).shift(1)
-ret = spy.pct_change().reindex(f.index)
-bt = pd.DataFrame({"Filter": (1 + (ret * expo).fillna(0)).cumprod(),
-                   "Buy & hold": (1 + ret.fillna(0)).cumprod()})
-st.subheader("Rough backtest (no costs, taxes, or T-bill yield on cash)")
-st.line_chart(bt)
-dd = bt / bt.cummax() - 1
-st.write("Max drawdown:", dd.min().map("{:.1%}".format).to_dict())
 
-st.caption("Research tool, not financial advice. Data: Yahoo Finance, FRED (ICE BofA, Chicago Fed, Treasury). "
-           "Breadth is live-only and excluded from the historical score.")
+def cohort(mask, name):
+    m = mask.fillna(False)
+    return {
+        "Cohort": name,
+        "N": int(m.sum()),
+        "5d avg %": fwd[5][m].mean() * 100,
+        "21d avg %": fwd[21][m].mean() * 100,
+        "21d win %": (fwd[21][m].dropna() > 0).mean() * 100,
+        "63d avg %": fwd[63][m].mean() * 100,
+        "Avg worst dip 21d %": mae[m].mean() * 100,
+    }
+
+
+rows = [
+    cohort(entry_mask, "Entry signals"),
+    cohort(d.c_depth, "Any day in a pullback (depth only)"),
+    cohort(pd.Series(True, index=d.index), "All days"),
+]
+st.dataframe(pd.DataFrame(rows).round(1), hide_index=True, use_container_width=True)
+st.caption("Returns are measured from the next day's close after the signal. "
+           "'Worst dip' is the average lowest point in the following 21 trading days.")
+
+if chosen:
+    st.subheader("Recent signals")
+    rec = pd.DataFrame({
+        "Date": [x.date() for x in chosen],
+        "SPY": d.spy.loc[chosen].round(2).values,
+        "Drawdown %": (d.dd.loc[chosen] * 100).round(1).values,
+        "21d after %": (fwd[21].loc[chosen] * 100).round(1).values,
+    }).iloc[::-1].head(12)
+    st.dataframe(rec, hide_index=True, use_container_width=True)
+
+st.caption("Research tool, not financial advice. Data: Yahoo Finance and FRED (ICE BofA). "
+           "Past signal performance does not guarantee future results; sample sizes are small.")
