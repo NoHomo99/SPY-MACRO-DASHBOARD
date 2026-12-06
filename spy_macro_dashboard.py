@@ -20,7 +20,7 @@ START = "1999-01-01"
 st.sidebar.header("Settings")
 st.sidebar.subheader("Pullback / washout")
 lookback = st.sidebar.number_input("Measure drawdown from N-day high", value=60, step=5)
-dd_thr = st.sidebar.number_input("Pullback depth (%)", value=4.0, step=0.5)
+dd_thr = st.sidebar.number_input("Pullback depth (%)", value=3.5, step=0.5)
 fear_mult = st.sidebar.number_input("Fear: VIX >= x times its 50d avg", value=1.25, step=0.05)
 rsi_thr = st.sidebar.number_input("Oversold: RSI(14) below", value=35, step=1)
 min_cond = st.sidebar.selectbox("Washout needs this many of 3 conditions", [1, 2, 3], index=1)
@@ -28,8 +28,11 @@ window = st.sidebar.number_input("Washout stays active for N days", value=7, ste
 st.sidebar.subheader("Turn confirmation")
 turn_pct = st.sidebar.number_input("VIX down from 10d high by (%)", value=15.0, step=1.0)
 st.sidebar.subheader("Gates (block entries when off)")
-trend_gate = st.sidebar.checkbox("SPY above 200d SMA", value=True)
+trend_gate = st.sidebar.checkbox("SPY above 200d SMA", value=False)
 credit_gate = st.sidebar.checkbox("Credit not stressed (HYG/IEF z > -1.5)", value=True)
+fed_gate = st.sidebar.checkbox("Fed not hiking", value=False)
+fed_months = st.sidebar.number_input("Hiking = fed funds up over last N months", value=6, min_value=1, step=1)
+fed_rise = st.sidebar.number_input("...by at least (pct pts)", value=0.25, step=0.25)
 cooldown = st.sidebar.number_input("Min trading days between signals", value=10, step=1)
 start_year = st.sidebar.number_input("Analysis start year", value=2000, min_value=2000, max_value=2024, step=1)
 if st.sidebar.button("Refresh data"):
@@ -39,6 +42,30 @@ st.title("SPY Pullback Entries")
 
 
 # ---------------- Data ----------------
+def get_key() -> str:
+    k = os.getenv("FRED_API_KEY", "")
+    if not k:
+        try:
+            k = st.secrets.get("FRED_API_KEY", "")
+        except Exception:
+            k = ""
+    return k
+
+
+@st.cache_data(ttl=3600)
+def fred(series: str, api_key: str, start: str) -> pd.Series:
+    r = requests.get(
+        FRED_URL,
+        params=dict(series_id=series, api_key=api_key, file_type="json", observation_start=start),
+        timeout=20,
+    )
+    r.raise_for_status()
+    obs = pd.DataFrame(r.json()["observations"])
+    v = pd.to_numeric(obs["value"], errors="coerce")
+    v.index = pd.to_datetime(obs["date"])
+    return v.dropna()
+
+
 @st.cache_data(ttl=900)
 def prices(tickers: tuple, start: str) -> pd.DataFrame:
     df = yf.download(list(tickers), start=start, auto_adjust=True, progress=False)["Close"]
@@ -56,8 +83,23 @@ idx = spy.index
 vix = px["^VIX"].reindex(idx).ffill()
 hy = (px["HYG"] / px["IEF"]).reindex(idx).ffill()  # falling ratio = credit spreads widening
 
+ff_chg = pd.Series(np.nan, index=idx)
+if fed_gate:
+    fkey = get_key()
+    if not fkey:
+        st.error("The Fed gate needs a FRED API key. Add FRED_API_KEY to your app secrets.")
+        st.stop()
+    try:
+        ff_raw = fred("DFF", fkey, START)  # effective federal funds rate, daily
+    except Exception as e:
+        st.error(f"Fed funds data failed to load: {e}")
+        st.stop()
+    ff = ff_raw.reindex(ff_raw.index.union(idx)).ffill().reindex(idx).shift(1)  # 1-day lag
+    ff_chg = ff - ff.shift(int(fed_months * 21))
+
 # ---------------- Indicators ----------------
-d = pd.DataFrame({"spy": spy, "vix": vix, "hy": hy})
+d = pd.DataFrame({"spy": spy, "vix": vix, "hy": hy, "ff_chg": ff_chg})
+d["hiking"] = d.ff_chg >= fed_rise
 d["high"] = d.spy.rolling(int(lookback)).max()
 d["dd"] = d.spy / d.high - 1
 delta = d.spy.diff()
@@ -84,6 +126,8 @@ if trend_gate:
     gate &= d.spy > d.sma200
 if credit_gate:
     gate &= d.hy_z > -1.5
+if fed_gate:
+    gate &= ~d.hiking
 
 entry_raw = setup & turn & gate
 
@@ -143,6 +187,9 @@ check = pd.DataFrame(
          ok(t.spy > t.sma200) if trend_gate else "➖"),
         ("Gate: credit not stressed" + ("" if credit_gate else " (off)"), f"z = {t.hy_z:.2f}",
          ok(t.hy_z > -1.5) if credit_gate else "➖"),
+        ("Gate: Fed not hiking" + ("" if fed_gate else " (off)"),
+         f"{t.ff_chg:+.2f} pts over {int(fed_months)}m" if fed_gate else "",
+         ok(not t.hiking) if fed_gate else "➖"),
     ],
     columns=["Condition", "Value", "Met"],
 )
@@ -273,5 +320,5 @@ if chosen:
     }).iloc[::-1].head(12)
     st.dataframe(rec, hide_index=True, use_container_width=True)
 
-st.caption("Research tool, not financial advice. Data: Yahoo Finance (SPY, VIX, HYG, IEF). "
+st.caption("Research tool, not financial advice. Data: Yahoo Finance (SPY, VIX, HYG, IEF); FRED (fed funds, Fed gate only). "
            "Past signal performance does not guarantee future results; sample sizes are small.")
